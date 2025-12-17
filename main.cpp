@@ -5,7 +5,6 @@
 #include <vector>
 #include <thread>
 #include <algorithm>
-#include <ranges>
 #include <iostream>
 #include <iomanip>
 #include <fstream>
@@ -30,19 +29,13 @@ static  void pin_cpu(int cpu) {
 static  bool set_realtime_priority(int priority = 50) {
     sched_param param{};
     param.sched_priority = priority;
-    if (sched_setscheduler(0, SCHED_FIFO, &param) != 0) {
-        return false;
-    }
-    sched_yield();
-    return true;
+    return sched_setscheduler(0, SCHED_FIFO, &param) == 0;
 }
 
 static  void unpin_cpu(int online_cpus) {
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (int i = 0; i < online_cpus; ++i) {
-        CPU_SET(i, &set);
-    }
+    for (int i = 0; i < online_cpus; ++i) CPU_SET(i, &set);
     sched_setaffinity(0, sizeof(set), &set);
 }
 
@@ -79,7 +72,6 @@ static double estimate_tsc_ghz(int pin_to_cpu = 0) {
         clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
         double dt = static_cast<double>(t1.tv_sec - t0.tv_sec) +
                     static_cast<double>(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-        if (dt <= 0.0) dt = static_cast<double>(sleep_us) / 1e6;
         samples[s] = static_cast<double>(c1 - c0) / dt / 1e9;
     }
     std::ranges::nth_element(samples, samples + num_samples / 2);
@@ -108,38 +100,16 @@ struct Shared {
     alignas(128) ReceiverSide receiver;
 };
 
-static_assert(sizeof(Shared) >= 256, "Shared must have proper padding");
-
-struct SharedAlloc {
-    Shared *ptr;
-    void *raw_ptr;
-    size_t size;
-};
-
-static SharedAlloc g_shared_alloc{nullptr, nullptr, 0};
-
 static Shared *alloc_shared() {
-    constexpr size_t alignment = 4096;
-    const size_t alloc_size = sizeof(Shared) + alignment;
-    void *raw = mmap(nullptr, alloc_size,
+    void *ptr = mmap(nullptr, sizeof(Shared),
                      PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS,
                      -1, 0);
-    if (raw == MAP_FAILED) {
+    if (ptr == MAP_FAILED) {
         std::cerr << "ERROR: mmap failed: " << strerror(errno) << "\n";
         return nullptr;
     }
-    auto aligned = reinterpret_cast<Shared *>(
-        (reinterpret_cast<uintptr_t>(raw) + alignment - 1) & ~(alignment - 1));
-    g_shared_alloc = {aligned, raw, alloc_size};
-    return aligned;
-}
-
-static void free_shared() {
-    if (g_shared_alloc.raw_ptr != nullptr) {
-        munmap(g_shared_alloc.raw_ptr, g_shared_alloc.size);
-        g_shared_alloc = {nullptr, nullptr, 0};
-    }
+    return static_cast<Shared *>(ptr);
 }
 
 static std::string read_string_file(const std::string &path) {
@@ -186,7 +156,6 @@ struct CpuTopo {
 
 static std::vector<CpuTopo> read_topology(int online) {
     std::vector<CpuTopo> t;
-    t.reserve(online);
     for (int c = 0; c < online; ++c) {
         std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
         int pkg = read_int_file(base + "physical_package_id");
@@ -198,14 +167,12 @@ static std::vector<CpuTopo> read_topology(int online) {
 
 static std::vector<int> select_no_smt(const std::vector<CpuTopo> &topo) {
     std::unordered_map<uint64_t, int> seen;
-    seen.reserve(topo.size() * 2);
     for (const auto &x: topo) {
         uint64_t key = (uint64_t(uint32_t(x.pkg)) << 32) | uint32_t(x.core);
         if (!seen.count(key) || seen[key] > x.cpu)
             seen[key] = x.cpu;
     }
     std::vector<int> cpus;
-    cpus.reserve(seen.size());
     for (const auto &kv: seen) cpus.push_back(kv.second);
     std::ranges::sort(cpus);
     return cpus;
@@ -215,6 +182,7 @@ static void measure_oneway_A_to_B(int cpuA, int cpuB,
                                   bool two_lines,
                                   Shared &sh,
                                   int warmup,
+                                  int online,
                                   std::vector<int64_t> &out_cycles) {
     const int iters = static_cast<int>(out_cycles.size());
     std::atomic<bool> start{false};
@@ -224,7 +192,8 @@ static void measure_oneway_A_to_B(int cpuA, int cpuB,
     sh.receiver.ack.v.store(0, std::memory_order_relaxed);
     sh.receiver.ts.v.store(0, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    std::jthread thrB([&](std::stop_token stoken) {
+    unpin_cpu(online); // Reset affinity so jthread doesn't inherit single-CPU pin
+    std::jthread thrB([&, cpuB](std::stop_token stoken) {
         pin_cpu(cpuB);
         set_realtime_priority();
         ready.store(true, std::memory_order_release);
@@ -253,6 +222,7 @@ static void measure_oneway_A_to_B(int cpuA, int cpuB,
             last = s1;
         }
     });
+    usleep(100); // Let thrB start and pin to its CPU
     pin_cpu(cpuA);
     set_realtime_priority();
     while (!ready.load(std::memory_order_acquire)) spin_pause();
@@ -274,7 +244,6 @@ static void measure_oneway_A_to_B(int cpuA, int cpuB,
     for (int i = 0; i < iters; ++i) {
         out_cycles[i] = send(static_cast<uint64_t>(warmup + i + 1));
     }
-    thrB.request_stop();
 }
 
 static void dump_matrix(const char *name,
@@ -293,22 +262,10 @@ static void dump_matrix(const char *name,
                 std::cout << ",-";
                 continue;
             }
-            double v = m[i][j];
-            if (v < 0) std::cout << ",-";
-            else std::cout << "," << v;
+            std::cout << "," << m[i][j];
         }
         std::cout << "\n";
     }
-}
-
-static void dump_selected_cpus(const std::vector<int> &cpus,
-                               const std::vector<int> &cpu_to_pkg,
-                               const std::vector<int> &cpu_to_core) {
-    std::cout << "nosmt_cpu_map:";
-    for (int c: cpus) {
-        std::cout << " " << c << "(p" << cpu_to_pkg[c] << "c" << cpu_to_core[c] << ")";
-    }
-    std::cout << "\n";
 }
 
 int main(int argc, char **argv) {
@@ -347,12 +304,6 @@ int main(int argc, char **argv) {
         std::cerr << "ERROR: Need at least 2 physical cores, found " << n << "\n";
         return 1;
     }
-    std::vector<int> cpu_to_pkg(online, -1);
-    std::vector<int> cpu_to_core(online, -1);
-    for (const auto &x: topo) {
-        cpu_to_pkg[x.cpu] = x.pkg;
-        cpu_to_core[x.cpu] = x.core;
-    }
     const double tsc_ghz = estimate_tsc_ghz();
     unpin_cpu(online);
     std::cout << "online=" << online
@@ -361,7 +312,6 @@ int main(int argc, char **argv) {
             << " warmup=" << warmup
             << " iters=" << iters
             << "\n";
-    dump_selected_cpus(cpus, cpu_to_pkg, cpu_to_core);
     if (!check_cpu_governor(cpus)) {
         return 1;
     }
@@ -382,10 +332,10 @@ int main(int argc, char **argv) {
             if (ai == bi) continue;
             const int a = cpus[ai];
             const int b = cpus[bi];
-            std::cerr << "measuring " << a << " -> " << b << "\n";
+            std::cerr << "measuring " << a << " -> " << b << std::endl;
             for (int mode = 1; mode <= 2; ++mode) {
                 const bool two = (mode == 2);
-                measure_oneway_A_to_B(a, b, two, sh, warmup, cycles);
+                measure_oneway_A_to_B(a, b, two, sh, warmup, online, cycles);
                 for (int i = 0; i < iters; ++i) {
                     ns[i] = static_cast<double>(cycles[i]) / tsc_ghz;
                 }
@@ -414,6 +364,5 @@ int main(int argc, char **argv) {
     dump_matrix("2CL median ns", cpus, med2);
     dump_matrix("2CL p90 ns", cpus, p902);
     dump_matrix("2CL p95 ns", cpus, p952);
-    free_shared();
     return 0;
 }
